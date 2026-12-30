@@ -1,0 +1,157 @@
+name: Ubuntu iDroid unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [temp/ios27-idroid-agy-glibc]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    env:
+      BUNDLE_AGY: "0"
+      RUSTUP_TOOLCHAIN: "1.91.1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux ARM64 build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld meson ninja-build libarchive-dev libsqlite3-dev pkg-config zlib1g-dev zip unzip python3-pip libssl-dev curl
+          rustup toolchain install 1.91.1 --profile minimal --target aarch64-apple-ios
+          printf '%s\n' 'ziglang==0.14.1 --hash=sha256:7994b27f3cbfcedea43f9b7552e38b45857bdf0e9a45065474092dd74e7048cf' > "$RUNNER_TEMP/zig-requirements.txt"
+          python3 -m pip --disable-pip-version-check install --only-binary=:all: --require-hashes --target "$RUNNER_TEMP/zig" -r "$RUNNER_TEMP/zig-requirements.txt"
+          echo "ZIG=$RUNNER_TEMP/zig/ziglang/zig" >> "$GITHUB_ENV"
+          mkdir -p build/tools
+          curl -fLsS --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o build/tools/xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  build/tools/xcodegen.zip' | sha256sum -c -
+          unzip -q build/tools/xcodegen.zip -d build/tools
+          xg="$(find build/tools -type f -name xcodegen -print -quit)"
+          test -n "$xg"
+          chmod +x "$xg"
+
+      - name: Build verified Alpine rootfs and genuine ARM64 glibc
+        run: |
+          set -euo pipefail
+          export CC=clang
+          bash scripts/package-agy-glibc-linux.sh
+          bash deps/prepare_alpine_rootfs.sh
+          test -s deps/resources/alpine-rootfs.zip
+          test -s deps/resources/agy-glibc-runtime.tar.gz
+          test "$(cat deps/resources/agy-version.txt)" = on-demand
+
+      - name: Test latest official agy inside the actual ARM64 iSH guest
+        run: |
+          set -euo pipefail
+          timeout 15m bash scripts/test-guest-agy.sh
+          rustc --edition=2021 --test src/native/rootfs_zip.rs -o build/rootfs-zip-tests
+          build/rootfs-zip-tests
+
+      - name: Set up Xcode 27.3 iDroid guest
+        id: xcode
+        uses: owngoal-dev/xcodebuild-linux-action-arm64@main
+        with:
+          prepare-swiftpm: "true"
+          toolchain-tag: "toolchain-xcode-27.3"
+
+      - name: Build device static libraries against iPhoneOS SDK
+        env:
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+        run: |
+          set -euo pipefail
+          sdk="$IDROID_ROOT/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+          test -d "$sdk"
+          bash scripts/build-ios-idroid-native.sh "$sdk"
+
+      - name: Generate Xcode project and archive iOS 27 arm64
+        env:
+          IDROID_RUNNER: ${{ steps.xcode.outputs.runner }}
+          IDROID_ROOT: ${{ steps.xcode.outputs.root }}
+          IDROID_KERNEL: ${{ steps.xcode.outputs.ikernel }}
+        run: |
+          set -euo pipefail
+          "$IDROID_RUNNER" --root "$IDROID_ROOT" --ikernel "$IDROID_KERNEL" --timeout 1800 -- /bin/bash -c '
+            set -euo pipefail
+            cd /work/workspace
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            xg="$(find build/tools -type f -name xcodegen -print -quit)"
+            test -n "$xg"
+            "$PWD/$xg" generate
+            xcodebuild archive \
+              -project Antigravity.xcodeproj \
+              -scheme Antigravity \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination "generic/platform=iOS" \
+              -archivePath "$PWD/build/Antigravity.xcarchive" \
+              IPHONEOS_DEPLOYMENT_TARGET=27.0 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              ARCHS=arm64 \
+              ONLY_ACTIVE_ARCH=NO
+          ' 2>&1 | tee build/xcodebuild.log
+
+      - name: Verify app resources and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app=build/Antigravity.xcarchive/Products/Applications/Antigravity.app
+          test -d "$app"
+          for f in Info.plist Antigravity alpine-rootfs.zip alpine-packages.json agy-version.txt agy-glibc-runtime.tar.gz agy-glibc-copyright.txt agy-glibc-package.txt LICENSE LICENSE.IOS THIRD_PARTY_LICENSES.md LICENSES/Zig-MIT.txt PlugIns/AntigravityLiveActivity.appex/Info.plist; do
+              test -s "$app/$f" || { echo "::error::Missing $f"; exit 1; }
+          done
+          test -d "$app/default_mount"
+          test "$(cat "$app/agy-version.txt")" = on-demand
+          for lang in en zh-Hans zh-Hant ja ko; do
+              test -f "$app/$lang.lproj/Localizable.strings"
+              test -f "$app/$lang.lproj/InfoPlist.strings"
+          done
+          python3 - "$app/Info.plist" <<'PY'
+          import plistlib,sys
+          info=plistlib.load(open(sys.argv[1],"rb"))
+          assert info["CFBundleIdentifier"]=="io.github.jayvoidba.antigravity", info
+          assert info["CFBundleExecutable"]=="Antigravity", info
+          PY
+          mkdir -p build/ipa/Payload
+          cp -a "$app" build/ipa/Payload/Antigravity.app
+          (cd build/ipa && zip -qry ../Antigravity-iOS27-unsigned.ipa Payload)
+          unzip -tq build/Antigravity-iOS27-unsigned.ipa
+          unzip -Z1 build/Antigravity-iOS27-unsigned.ipa | grep -Fx 'Payload/Antigravity.app/Info.plist'
+          (cd build && sha256sum Antigravity-iOS27-unsigned.ipa > SHA256SUMS.txt)
+          cat build/SHA256SUMS.txt
+
+      - name: Upload IPA and checksum
+        uses: actions/upload-artifact@v4
+        with:
+          name: Antigravity-iOS27-unsigned
+          path: |
+            build/Antigravity-iOS27-unsigned.ipa
+            build/SHA256SUMS.txt
+            deps/resources/agy-glibc-package.txt
+          if-no-files-found: error
+
+      - name: Upload failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-failure-logs
+          path: |
+            build/xcodebuild.log
+            deps/ish/build-ios/meson-logs/meson-log.txt
+            deps/ish/build-native/meson-logs/meson-log.txt
+          if-no-files-found: ignore
+
+      - if: always() && steps.xcode.outputs.cleanup != ''
+        env:
+          CLEANUP: ${{ steps.xcode.outputs.cleanup }}
+        run: bash "$CLEANUP"
