@@ -893,6 +893,80 @@ def patch_arm64_crypto_relocations(ish_dir: str) -> None:
     print("Patched four ARM64 SHA512 feature-flag relocations for ELF")
 
 
+def patch_native_linux_cli(ish_dir: str) -> None:
+    # The pinned CLI is written for Darwin. Only the host-specific diagnostic
+    # and memory-accounting APIs differ; preserve its Linux interpreter and
+    # memory governor instead of disabling either.
+    path = os.path.join(ish_dir, "main.c")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    marker = "/* Linux native CLI portability */"
+    if marker in text:
+        return
+    changes = [
+        ("#include <mach/mach.h>\n#include <pthread.h>\n#include <sys/sysctl.h>   // [T-ish-cli-memory-governor] hw.memsize",
+         marker + "\n#ifdef __APPLE__\n#include <mach/mach.h>\n#include <sys/sysctl.h>\n#else\n#include <ucontext.h>\n#endif\n#include <pthread.h>"),
+        ("#if defined(__aarch64__) && defined(GUEST_ARM64)\n    // If we're inside JIT code",
+         "#if defined(__APPLE__) && defined(__aarch64__) && defined(GUEST_ARM64)\n    // If we're inside JIT code"),
+        ("#ifdef __aarch64__\n    len = snprintf(buf, sizeof(buf),",
+         "#if defined(__APPLE__) && defined(__aarch64__)\n    len = snprintf(buf, sizeof(buf),"),
+        ("    write(STDERR_FILENO, buf, len);\n#endif\n    void *bt[20];",
+         """    write(STDERR_FILENO, buf, len);
+#elif defined(__linux__) && defined(__aarch64__)
+    len = snprintf(buf, sizeof(buf), "pc: 0x%llx\\nsp: 0x%llx\\n",
+        (unsigned long long)uc->uc_mcontext.pc,
+        (unsigned long long)uc->uc_mcontext.sp);
+    write(STDERR_FILENO, buf, len);
+#endif
+    void *bt[20];"""),
+        ("    task_vm_info_data_t info;", "#ifdef __APPLE__\n    task_vm_info_data_t info;"),
+        ("    return (uint64_t) info.phys_footprint;\n}",
+         """    return (uint64_t) info.phys_footprint;
+#else
+    unsigned long long total = 0, resident = 0;
+    FILE *statm = fopen("/proc/self/statm", "r");
+    if (!statm) return 0;
+    int fields = fscanf(statm, "%llu %llu", &total, &resident);
+    fclose(statm);
+    long page = sysconf(_SC_PAGESIZE);
+    return fields == 2 && page > 0 ? (uint64_t)resident * (uint64_t)page : 0;
+#endif
+}"""),
+        ('    uint64_t bytes = 0;\n    size_t len = sizeof(bytes);\n    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0)\n        return 0;\n    return bytes;',
+         """#ifdef __APPLE__
+    uint64_t bytes = 0;
+    size_t len = sizeof(bytes);
+    if (sysctlbyname("hw.memsize", &bytes, &len, NULL, 0) != 0)
+        return 0;
+    return bytes;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
+    if (pages <= 0 || page_size <= 0) return 0;
+    uint64_t bytes = (uint64_t)pages * (uint64_t)page_size;
+    FILE *max = fopen("/sys/fs/cgroup/memory.max", "r");
+    if (max) {
+        unsigned long long cap = 0;
+        if (fscanf(max, "%llu", &cap) == 1 && cap > 0 && cap < bytes)
+            bytes = (uint64_t)cap;
+        fclose(max);
+    }
+    return bytes;
+#endif"""),
+        ("    static char altstack[SIGSTKSZ];\n    stack_t ss = {.ss_sp = altstack, .ss_size = SIGSTKSZ};",
+         """    size_t stack_size = (size_t)SIGSTKSZ;
+    void *altstack = malloc(stack_size);
+    if (!altstack) { perror("signal stack"); return 1; }
+    stack_t ss = {.ss_sp = altstack, .ss_size = stack_size};"""),
+    ]
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise RuntimeError("Unexpected CLI host source for Linux portability: " + old[:80])
+        text = text.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    print("Patched native CLI host APIs while preserving guest memory governor")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path-to-deps/ish>", file=sys.stderr)
@@ -907,6 +981,7 @@ def main() -> None:
     patch_futex_deadline_clock(ish_dir)
     patch_exec_argument_limit(ish_dir)
     patch_arm64_crypto_relocations(ish_dir)
+    patch_native_linux_cli(ish_dir)
 
 
 if __name__ == "__main__":
