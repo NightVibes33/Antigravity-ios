@@ -47,7 +47,7 @@ final class AntigravityManager: ObservableObject {
     static let shared = AntigravityManager()
     private let logger = AppLogger(category: "AntigravityManager")
 
-    static let manifestURL = URL(string: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64_musl.json")!
+    static let manifestURL = URL(string: "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json")!
 
     @Published private(set) var isBooting = false
     @Published private(set) var isReady = false
@@ -231,9 +231,13 @@ final class AntigravityManager: ObservableObject {
 
     func checkLatestAgyVersion() async throws -> AgyReleaseManifest {
         let (data, response) = try await URLSession.shared.data(from: Self.manifestURL)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              http.url?.scheme == "https" else {
+        guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else {
             throw URLError(.badServerResponse)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw NSError(domain: "AntigravityManager", code: http.statusCode, userInfo: [
+                NSLocalizedDescriptionKey: "Official Antigravity release manifest returned HTTP \(http.statusCode). Try again later."
+            ])
         }
         let manifest = try JSONDecoder().decode(AgyReleaseManifest.self, from: data)
         guard manifest.validatedDownloadURL != nil else {
@@ -300,6 +304,8 @@ final class AntigravityManager: ObservableObject {
         }
 
         let manifest = try await checkLatestAgyVersion()
+        try await ensureEnvironmentReady()
+        try await installGlibcRuntimeIfNeeded()
         guard let downloadURL = manifest.validatedDownloadURL else {
             throw NSError(domain: "AntigravityManager", code: 1, userInfo: [NSLocalizedDescriptionKey: AppLocalized("Invalid manifest URL")])
         }
@@ -387,6 +393,56 @@ final class AntigravityManager: ObservableObject {
         updateProgressText = AppLocalized("Installed Antigravity CLI v%@", manifest.version)
         AntigravityACPClient.shared.stop()
         refreshLocalStatus()
+    }
+
+    /// Current official agy releases link against glibc. Install the verified
+    /// Ubuntu ARM64 runtime shipped with this build inside the existing guest,
+    /// without replacing Alpine's musl loader or deleting user workspaces.
+    private func installGlibcRuntimeIfNeeded() async throws {
+        let probe = await runShellCommand("test -x /lib/ld-linux-aarch64.so.1 && /lib/ld-linux-aarch64.so.1 --version", timeout: 30)
+        if probe.exitCode == 0 { return }
+        guard let archive = Bundle.main.url(forResource: "agy-glibc-runtime", withExtension: "tar.gz") else {
+            throw NSError(domain: "AntigravityManager", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "The current official CLI needs ARM64 glibc. This build is missing its compatibility runtime."
+            ])
+        }
+        updateProgressText = "Installing ARM64 glibc runtime..."
+        let guestPath = "/tmp/agy-glibc-\(UUID().uuidString).tar.gz"
+        let rootfs = RootfsManager.shared
+        let hostURL = rootfs.hostURL(forLinuxPath: guestPath)
+        defer { rootfs.removeFakefsPath(guestPath) }
+        try FileManager.default.copyItem(at: archive, to: hostURL)
+        rootfs.ensureParentDirsInMetaDB(for: guestPath)
+        rootfs.ensureFakefsMetadata(for: guestPath, isDirectory: false, mode: 0o100600)
+        let script = """
+        set -e
+        test ! -e /lib/ld-linux-aarch64.so.1
+        test ! -e /lib/aarch64-linux-gnu
+        stage="$(mktemp -d /tmp/agy-glibc-stage.XXXXXX)"
+        moved=0
+        cleanup() {
+            rm -rf "$stage"
+            if [ "$moved" = 1 ]; then
+                rm -f /lib/ld-linux-aarch64.so.1
+                rm -rf /lib/aarch64-linux-gnu
+            fi
+        }
+        trap cleanup EXIT
+        tar -xzf '\(guestPath)' -C "$stage"
+        test -f "$stage/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        "$stage/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1" --version
+        mv "$stage/lib/aarch64-linux-gnu" /lib/aarch64-linux-gnu
+        moved=1
+        ln -s aarch64-linux-gnu/ld-linux-aarch64.so.1 /lib/ld-linux-aarch64.so.1
+        /lib/ld-linux-aarch64.so.1 --version
+        moved=0
+        """
+        let installed = await runShellCommand(script, timeout: 120)
+        guard installed.exitCode == 0 else {
+            throw NSError(domain: "AntigravityManager", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "ARM64 glibc setup failed without replacing an existing runtime: \(installed.errorOutput.isEmpty ? installed.output : installed.errorOutput)"
+            ])
+        }
     }
 
     private static nonisolated func computeSHA512(fileURL: URL) throws -> String {
