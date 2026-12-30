@@ -52,5 +52,5 @@ export SDKROOT="$sdk"
 bash deps/build_ish.sh release
 for f in libish.a libish_emu.a libfakefs.a libagy_zip.a libagy_terminal.a libish_aot.a; do
     test -s "deps/libs/$f"
-    llvm-ar t "deps/libs/$f" | head -n 1
+    llvm-ar t "deps/libs/$f" | sed -n '1p'
 done
