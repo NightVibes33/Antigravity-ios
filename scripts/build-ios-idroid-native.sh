@@ -19,9 +19,9 @@ curl -fLsS --retry 3 https://github.com/llvm/llvm-project/releases/download/llvm
 echo "788ba56506544d98bb5a29e59ac1c80055d879faeb5b1c6c74c199a39ad68f38  $archive" | sha256sum -c -
 # Extract the compiler, linker, tools, resource headers and shared
 # libraries only; the remaining libraries/docs are not needed.
-tar --zstd -tf "$archive" | awk '/^[^/]+\/(bin\/(clang[^/]*|lld[^/]*|ld[^/]*|llvm-(ar|ranlib|strip|nm|objdump|readobj|objcopy))|lib(64)?\/clang\/.*|lib(64)?\/[^/]*\.so(\.[^/]*)?)$/' > "$shim/llvm-members"
+zstd -dc --long=30 "$archive" | tar -tf - | awk '/^[^/]+\/(bin\/(clang[^/]*|lld[^/]*|ld[^/]*|llvm-(ar|ranlib|strip|nm|objdump|readobj|objcopy))|lib(64)?\/clang\/.*|lib(64)?\/[^/]*\.so(\.[^/]*)?)$/' > "$shim/llvm-members"
 test -s "$shim/llvm-members"
-tar --zstd -xf "$archive" -C "$llvm" --strip-components=1 -T "$shim/llvm-members"
+zstd -dc --long=30 "$archive" | tar -xf - -C "$llvm" --strip-components=1 -T "$shim/llvm-members"
 rm "$archive"
 export AGY_LLVM_BIN="$llvm/bin"
 export LD_LIBRARY_PATH="$llvm/lib:$llvm/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
