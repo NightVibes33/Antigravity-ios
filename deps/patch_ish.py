@@ -871,6 +871,28 @@ def patch_exec_argument_limit(ish_dir: str) -> None:
     )
 
 
+def patch_arm64_crypto_relocations(ish_dir: str) -> None:
+    # Mach-O and ELF use different syntax for an external data symbol.
+    # Keep the original Apple instruction sequence and preserve the same
+    # feature-flag load on Linux through the ELF GOT.
+    path = os.path.join(ish_dir, "asbestos", "guest-arm64", "gadgets-aarch64", "crypto.S")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    old = "    adrp x8, NAME(ish_host_sha512)@PAGE\n    ldrb w8, [x8, NAME(ish_host_sha512)@PAGEOFF]"
+    new = "#ifdef __APPLE__\n" + old + "\n#else\n" + (
+        "    adrp x8, :got:NAME(ish_host_sha512)\n"
+        "    ldr x8, [x8, :got_lo12:NAME(ish_host_sha512)]\n"
+        "    ldrb w8, [x8]\n#endif"
+    )
+    if text.count(":got_lo12:NAME(ish_host_sha512)") == 4:
+        return
+    if text.count(old) != 4:
+        raise RuntimeError("Unexpected ARM64 SHA512 relocation source; refusing an unverified patch")
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text.replace(old, new))
+    print("Patched four ARM64 SHA512 feature-flag relocations for ELF")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path-to-deps/ish>", file=sys.stderr)
@@ -884,6 +906,7 @@ def main() -> None:
     patch_poll_idle_valve(ish_dir)
     patch_futex_deadline_clock(ish_dir)
     patch_exec_argument_limit(ish_dir)
+    patch_arm64_crypto_relocations(ish_dir)
 
 
 if __name__ == "__main__":
