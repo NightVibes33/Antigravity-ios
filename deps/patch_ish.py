@@ -1025,6 +1025,31 @@ static int fakefs_host_fd_path(int fd, char out[PATH_MAX]) {
     print("Patched native Linux stat timestamps and descriptor path lookup")
 
 
+def patch_netlink_linux_host(ish_dir: str) -> None:
+    # The guest protocol stays unchanged. Select native host interface
+    # metadata structures only for the Linux CI host.
+    path = os.path.join(ish_dir, "fs", "netlink.c")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    if "#include <linux/if_packet.h>" in text:
+        return
+    changes = [
+        ("#include <net/if_dl.h>\n#include <net/if_types.h>", "#if defined(__APPLE__)\n#include <net/if_dl.h>\n#include <net/if_types.h>\n#elif defined(__linux__)\n#include <linux/if_packet.h>\n#include <linux/if_link.h>\n#include <net/if_arp.h>\n#include <sys/ioctl.h>\n#endif"),
+        ("        if (ifa->ifa_addr->sa_family == AF_LINK) {", "#if defined(__APPLE__)\n        if (ifa->ifa_addr->sa_family == AF_LINK) {"),
+        ("        int fam = ifa->ifa_addr->sa_family;", "#elif defined(__linux__)\n        if (ifa->ifa_addr->sa_family == AF_PACKET) {\n            const struct sockaddr_ll *ll = (const struct sockaddr_ll *)(void *)ifa->ifa_addr;\n            if (ll->sll_hatype == ARPHRD_ETHER)\n                l->arphrd = ARPHRD_ETHER_L;\n            else if (ll->sll_hatype == ARPHRD_LOOPBACK)\n                l->arphrd = ARPHRD_LOOPBACK_L;\n            if (ll->sll_halen == 6) {\n                memcpy(l->lladdr, ll->sll_addr, 6);\n                l->has_lladdr = true;\n            }\n            // Match the existing read-only interface snapshot on Linux.\n            if (ifa->ifa_data != NULL) {\n                const struct rtnl_link_stats *d = ifa->ifa_data;\n                l->rx_bytes = d->rx_bytes;\n                l->rx_packets = d->rx_packets;\n                l->rx_errs = d->rx_errors;\n                l->rx_drop = d->rx_dropped;\n                l->rx_multicast = d->multicast;\n                l->tx_bytes = d->tx_bytes;\n                l->tx_packets = d->tx_packets;\n                l->tx_errs = d->tx_errors;\n                l->collisions = d->collisions;\n            }\n            int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);\n            if (fd >= 0) {\n                struct ifreq req = {0};\n                strncpy(req.ifr_name, ifa->ifa_name, sizeof(req.ifr_name) - 1);\n                if (ioctl(fd, SIOCGIFMTU, &req) == 0 && req.ifr_mtu > 0)\n                    l->mtu = (uint32_t)req.ifr_mtu;\n                close(fd);\n            }\n            continue;\n        }\n#endif\n        int fam = ifa->ifa_addr->sa_family;"),
+        ("#include <sys/types.h>", "#include <sys/types.h>\n#include <unistd.h>"),
+        ("            if (link_local)\n                a->local[2] = a->local[3] = 0;", "#if defined(__APPLE__)\n            if (link_local)\n                a->local[2] = a->local[3] = 0;\n#endif"),
+        ("                size_t off = offsetof(struct sockaddr_in6, sin6_addr);\n                if (m->sin6_len < off + 16)\n                    have = m->sin6_len > off ? m->sin6_len - off : 0;", "#if defined(__APPLE__)\n                size_t off = offsetof(struct sockaddr_in6, sin6_addr);\n                if (m->sin6_len < off + 16)\n                    have = m->sin6_len > off ? m->sin6_len - off : 0;\n#endif"),
+    ]
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise RuntimeError("Unexpected netlink host source: " + old[:80])
+        text = text.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    print("Patched Linux host interface metadata compatibility")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path-to-deps/ish>", file=sys.stderr)
@@ -1041,6 +1066,7 @@ def main() -> None:
     patch_arm64_crypto_relocations(ish_dir)
     patch_native_linux_cli(ish_dir)
     patch_fakefs_linux_host(ish_dir)
+    patch_netlink_linux_host(ish_dir)
 
 
 if __name__ == "__main__":
