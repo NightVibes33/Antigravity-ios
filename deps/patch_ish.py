@@ -967,6 +967,64 @@ def patch_native_linux_cli(ish_dir: str) -> None:
     print("Patched native CLI host APIs while preserving guest memory governor")
 
 
+def patch_fakefs_linux_host(ish_dir: str) -> None:
+    path = os.path.join(ish_dir, "fs", "fake.c")
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    marker = "/* Native Linux host filesystem API compatibility. */"
+    if marker in text:
+        return
+    anchor = "// TODO document database"
+    helper = """/* Native Linux host filesystem API compatibility. */
+#if defined(__linux__)
+#define st_atimespec st_atim
+#define st_mtimespec st_mtim
+#define st_ctimespec st_ctim
+#endif
+
+static int fakefs_host_fd_path(int fd, char out[PATH_MAX]) {
+#if defined(__APPLE__)
+    return fcntl(fd, F_GETPATH, out);
+#elif defined(__linux__)
+    char proc_path[64];
+    int length = snprintf(proc_path, sizeof(proc_path), "/proc/self/fd/%d", fd);
+    if (length < 0 || (size_t)length >= sizeof(proc_path)) {
+        errno = EINVAL;
+        return -1;
+    }
+    ssize_t size = readlink(proc_path, out, PATH_MAX - 1);
+    if (size < 0) return -1;
+    if (size == PATH_MAX - 1) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    out[size] = '\\0';
+    if (out[0] != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+#else
+    errno = ENOTSUP;
+    return -1;
+#endif
+}
+
+"""
+    replacements = [
+        ("fcntl(root_fd, F_GETPATH, root_abs)", "fakefs_host_fd_path(root_fd, root_abs)"),
+        ("fcntl(g_fakefs_mount->root_fd, F_GETPATH, fd_path)", "fakefs_host_fd_path(g_fakefs_mount->root_fd, fd_path)"),
+        (anchor, helper + anchor),
+    ]
+    for old, new in replacements:
+        if text.count(old) != 1:
+            raise RuntimeError("Unexpected fakefs source: " + old)
+        text = text.replace(old, new, 1)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    print("Patched native Linux stat timestamps and descriptor path lookup")
+
+
 def main() -> None:
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <path-to-deps/ish>", file=sys.stderr)
@@ -982,6 +1040,7 @@ def main() -> None:
     patch_exec_argument_limit(ish_dir)
     patch_arm64_crypto_relocations(ish_dir)
     patch_native_linux_cli(ish_dir)
+    patch_fakefs_linux_host(ish_dir)
 
 
 if __name__ == "__main__":
