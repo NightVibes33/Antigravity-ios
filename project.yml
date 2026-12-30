@@ -41,6 +41,15 @@ targets:
         buildPhase: resources
       - path: deps/resources/alpine-rootfs.zip
         buildPhase: resources
+      - path: deps/resources/agy-glibc-runtime.tar.gz
+        buildPhase: resources
+        optional: true
+      - path: deps/resources/agy-glibc-copyright.txt
+        buildPhase: resources
+        optional: true
+      - path: deps/resources/agy-glibc-package.txt
+        buildPhase: resources
+        optional: true
       - path: deps/resources/libvdso.so.elf
         buildPhase: resources
         optional: true
