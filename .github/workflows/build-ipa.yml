@@ -85,6 +85,8 @@ jobs:
             xcrun --sdk iphoneos --show-sdk-version
             xg="$(find build/tools -type f -name xcodegen -print -quit)"
             test -n "$xg"
+            export USER="${USER:-runner}"
+            export LOGNAME="${LOGNAME:-$USER}"
             "$PWD/$xg" generate
             xcodebuild archive \
               -project Antigravity.xcodeproj \
@@ -155,3 +157,4 @@ jobs:
         env:
           CLEANUP: ${{ steps.xcode.outputs.cleanup }}
         run: bash "$CLEANUP"
+
