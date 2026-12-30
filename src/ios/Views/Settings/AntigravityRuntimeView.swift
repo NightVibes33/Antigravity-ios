@@ -104,7 +104,7 @@ struct AntigravityRuntimeView: View {
                         .font(.footnote)
                 }
             } header: {
-                Text("Antigravity CLI (linux_arm64_musl)")
+                Text("Antigravity CLI (linux_arm64 · glibc)")
             } footer: {
                 Text("Downloads the unmodified official Google Antigravity CLI directly onto your device using 8 parallel connections with SHA-512 verification. Use is subject to Google Antigravity Terms of Service.")
             }
