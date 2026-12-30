@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 ISH_BIN="${ISH_BIN:-$ROOT_DIR/deps/ish/build-native/ish}"
 ROOTFS_DIR="${ROOTFS_DIR:-$ROOT_DIR/deps/resources/alpine-rootfs}"
-AGY_MANIFEST_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64_musl.json"
+AGY_MANIFEST_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json"
 
 [ -x "$ISH_BIN" ] || { echo "ERROR: native ish binary not found at $ISH_BIN" >&2; exit 1; }
 [ -d "$ROOTFS_DIR/data" ] || { echo "ERROR: rootfs not found at $ROOTFS_DIR" >&2; exit 1; }
@@ -42,6 +42,9 @@ if [ ! -f "$ROOTFS_DIR/data/usr/local/bin/agy" ]; then
     TMP_WORK="$(mktemp -d)"
     cp -R "$ROOTFS_DIR" "$TMP_WORK/rootfs"
     TEST_ROOTFS="$TMP_WORK/rootfs"
+    GLIBC_ARCHIVE="$ROOT_DIR/deps/resources/agy-glibc-runtime.tar.gz"
+    test -s "$GLIBC_ARCHIVE" || { echo "Missing verified ARM64 glibc archive" >&2; exit 1; }
+    "$ISH_BIN" -f "$TEST_ROOTFS" /bin/sh -c 'cd / && tar -xzf - && /lib/ld-linux-aarch64.so.1 --version' < "$GLIBC_ARCHIVE"
 
     MANIFEST_JSON="$(curl -fsSL "$AGY_MANIFEST_URL")"
     AGY_VERSION="$(python3 -c 'import json,sys; print(json.loads(sys.stdin.read())["version"])' <<< "$MANIFEST_JSON")"
